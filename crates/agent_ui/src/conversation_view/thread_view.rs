@@ -8424,6 +8424,8 @@ impl ThreadView {
         &self,
         group: SharedString,
         is_preview: bool,
+        compact: bool,
+        toggle_id: Option<acp_v1::ToolCallId>,
         command: Entity<Markdown>,
         window: &Window,
         cx: &Context<Self>,
@@ -8437,45 +8439,124 @@ impl ThreadView {
             .unwrap_or(&command_source)
             .to_string();
 
-        let mut style =
-            MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
-        style.container_style.text.font_size = Some(rems_from_px(12_f32).into());
-        style.container_style.text.line_height = Some(rems_from_px(17_f32).into());
-        style.height_is_multiple_of_line_height = true;
-        // Soft-wrap the command instead of horizontally scrolling it: the card is
-        // narrow, and in scroll mode a long command wraps anyway but its wrapped
-        // lines don't pick up the code block's left padding. Wrap mode lays the
-        // text out as a normal block inside the padded content box, so every
-        // line (wrapped or not) is padded consistently.
-        style.code_block_overflow_x_scroll = false;
-
         let header_bg = self.tool_card_header_bg(cx);
         let run_command_label = if is_preview {
+            let toggle_id_for_header = toggle_id.clone();
+            let toggle_id_for_disclosure = toggle_id.clone();
+            let disclosure_id = SharedString::from(format!("{group}-toggle-command"));
             Some(
-                h_flex().h_6().child(
-                    Label::new("Run Command")
-                        .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
+                h_flex()
+                    .id(SharedString::from(format!("{group}-run-command-header")))
+                    .h_6()
+                    .w_full()
+                    .justify_between()
+                    .when_some(toggle_id_for_header, |this, id| {
+                        this.cursor_pointer().on_click(cx.listener(
+                            move |this, _event: &ClickEvent, window, cx| {
+                                this.entry_view_state.update(cx, |state, _cx| {
+                                    state.toggle_tool_call_expansion(&id);
+                                });
+                                this.refresh_thread_search(window, cx);
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .child(
+                        Label::new("Run Command")
+                            .buffer_font(cx)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .when_some(toggle_id_for_disclosure, |this, id| {
+                        this.child(
+                            Disclosure::new(disclosure_id, !compact)
+                                .opened_icon(IconName::ChevronUp)
+                                .closed_icon(IconName::ChevronDown)
+                                .visible_on_hover(&group)
+                                .on_click(cx.listener(
+                                    move |this, _event: &ClickEvent, window, cx| {
+                                        this.entry_view_state.update(cx, |state, _cx| {
+                                            state.toggle_tool_call_expansion(&id);
+                                        });
+                                        this.refresh_thread_search(window, cx);
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                    }),
             )
         } else {
             None
         };
-        // Suppress the code block's built-in copy button so we don't stack two
-        // copy buttons on top of each other; the outer button below is the one
-        // we want, because it copies the unfenced command text.
-        let markdown_element = self
-            .render_markdown(command, style, cx)
-            .code_block_renderer(CodeBlockRenderer::Default {
-                copy_button_visibility: CopyButtonVisibility::Hidden,
-                wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
-                border: false,
-            });
+
         let copy_button_id = SharedString::from(format!("{group}-copy-command"));
-        let copy_button = CopyButton::new(copy_button_id, command_text)
+        let copy_button = CopyButton::new(copy_button_id, command_text.clone())
             .tooltip_label("Copy Command")
             .visible_on_hover(group.clone());
+
+        let command_body: AnyElement = if compact {
+            let mut lines = command_text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty());
+            let first_line = lines.next().unwrap_or("");
+            let extra_lines = lines.count();
+            let summary = if extra_lines > 0 {
+                format!("{first_line}  (+{extra_lines} lines)")
+            } else {
+                first_line.to_string()
+            };
+
+            div()
+                .id(SharedString::from(format!("{group}-compact-command")))
+                .w_full()
+                .min_w_0()
+                .px_1()
+                .pr_6()
+                .overflow_hidden()
+                .when_some(toggle_id, |this, id| {
+                    this.cursor_pointer().on_click(cx.listener(
+                        move |this, _event: &ClickEvent, window, cx| {
+                            this.entry_view_state.update(cx, |state, _cx| {
+                                state.toggle_tool_call_expansion(&id);
+                            });
+                            this.refresh_thread_search(window, cx);
+                            cx.notify();
+                        },
+                    ))
+                })
+                .child(
+                    Label::new(summary)
+                        .buffer_font(cx)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .line_clamp(1),
+                )
+                .into_any_element()
+        } else {
+            let mut style =
+                MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
+            style.container_style.text.font_size = Some(rems_from_px(12_f32).into());
+            style.container_style.text.line_height = Some(rems_from_px(17_f32).into());
+            style.height_is_multiple_of_line_height = true;
+            // Soft-wrap the command instead of horizontally scrolling it: the card is
+            // narrow, and in scroll mode a long command wraps anyway but its wrapped
+            // lines don't pick up the code block's left padding. Wrap mode lays the
+            // text out as a normal block inside the padded content box, so every
+            // line (wrapped or not) is padded consistently.
+            style.code_block_overflow_x_scroll = false;
+
+            // Suppress the code block's built-in copy button so we don't stack two
+            // copy buttons on top of each other; the outer button below is the one
+            // we want, because it copies the unfenced command text.
+            self.render_markdown(command, style, cx)
+                .code_block_renderer(CodeBlockRenderer::Default {
+                    copy_button_visibility: CopyButtonVisibility::Hidden,
+                    wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+                    border: false,
+                })
+                .into_any_element()
+        };
 
         v_flex()
             .group(group)
@@ -8483,8 +8564,15 @@ impl ThreadView {
             .p_1p5()
             .bg(header_bg)
             .when(is_preview, |this| this.pt_1().children(run_command_label))
-            .child(markdown_element)
-            .child(div().absolute().top_1().right_1().child(copy_button))
+            .child(command_body)
+            .child(
+                div()
+                    .absolute()
+                    .when(is_preview, |this| this.bottom_1())
+                    .when(!is_preview, |this| this.top_1())
+                    .right_1()
+                    .child(copy_button),
+            )
     }
 
     fn render_terminal_tool_call(
@@ -8548,18 +8636,25 @@ impl ThreadView {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "current directory".to_string());
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
-
         let is_expanded = self
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
+
+        let compact = !is_expanded
+            && !needs_confirmation
+            && !AgentSettings::get_global(cx).expand_terminal_card;
+        let toggle_id = (!needs_confirmation).then(|| tool_call.id.clone());
+
+        let command_element = self.render_collapsible_command(
+            header_group.clone(),
+            false,
+            compact,
+            toggle_id,
+            tool_call.label.clone(),
+            window,
+            cx,
+        );
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
@@ -9124,9 +9219,15 @@ impl ThreadView {
         let body = v_flex()
             .map(|this| {
                 if is_terminal_tool {
+                    let compact = !is_open
+                        && !needs_confirmation
+                        && !AgentSettings::get_global(cx).expand_terminal_card;
+                    let toggle_id = (!needs_confirmation).then(|| tool_call.id.clone());
                     this.child(self.render_collapsible_command(
                         card_header_id.clone(),
                         true,
+                        compact,
+                        toggle_id,
                         tool_call.label.clone(),
                         window,
                         cx,
