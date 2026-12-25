@@ -53,6 +53,23 @@ pub fn multi_page_pdf(pages: usize) -> Vec<u8> {
     assemble(&objects)
 }
 
+/// Three US Letter pages with a nested Table of Contents (both `/Dest` and `/GoTo` actions).
+pub fn outlined_pdf() -> Vec<u8> {
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R] /Count 3 >>".to_vec(),
+        stream("", b"0 0 0 rg 72 700 468 20 re f\n"),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R >>".to_vec(),
+        b"<< /Type /Outlines /First 8 0 R /Last 10 0 R /Count 3 >>".to_vec(),
+        b"<< /Title (Chapter 1) /Parent 7 0 R /Next 10 0 R /First 9 0 R /Last 9 0 R /Count 1 /Dest [4 0 R /Fit] >>".to_vec(),
+        b"<< /Title (Section 1.1) /Parent 8 0 R /Dest [5 0 R /Fit] >>".to_vec(),
+        b"<< /Title (Chapter 2) /Parent 7 0 R /Prev 8 0 R /A << /S /GoTo /D [6 0 R /Fit] >> >>".to_vec(),
+    ];
+    assemble(&objects)
+}
+
 /// A realistic three-page document: headings, body text, colored vector shapes
 /// and an embedded photo-like raster image, for checking rendering.
 pub fn sample_document() -> Vec<u8> {

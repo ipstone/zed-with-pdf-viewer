@@ -39,12 +39,28 @@ impl PageDimensions {
     }
 }
 
+/// Maximum bookmark nesting depth walked when extracting a document outline.
+const MAX_OUTLINE_DEPTH: usize = 32;
+
+/// Maximum total bookmark entries extracted from one document.
+const MAX_OUTLINE_NODES: usize = 10_000;
+
+/// One entry in a document's Table of Contents (PDF bookmark tree).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineItem {
+    pub title: String,
+    /// Zero-based destination page index, if this bookmark targets a page in this document.
+    pub page_index: Option<usize>,
+    pub children: Vec<OutlineItem>,
+}
+
 /// Page geometry and metadata for a document opened in the worker.
 #[derive(Debug, Clone)]
 pub struct DocumentInfo {
     pub id: DocumentId,
     pub pages: Vec<PageDimensions>,
     pub title: Option<String>,
+    pub outline: Vec<OutlineItem>,
 }
 
 /// A request to rasterize one rectangular tile of a page.
@@ -102,8 +118,11 @@ enum Job {
 struct Queue {
     /// Open and close jobs, served first and in order.
     control: VecDeque<Job>,
-    /// Render jobs, served newest-first.
+    /// Main viewport render jobs, served newest-first.
     renders: Vec<Job>,
+    /// Lower-priority render jobs (such as page thumbnails), served newest-first
+    /// only when no main viewport render is waiting.
+    background_renders: Vec<Job>,
 }
 
 /// Handle to the process-wide Pdfium worker thread.
@@ -176,14 +195,39 @@ impl PdfWorker {
         request: TileRequest,
         reply: impl FnOnce(Result<RenderedTile>) + Send + 'static,
     ) -> RenderTicket {
+        self.push_render(request, false, reply)
+    }
+
+    /// Queues a lower-priority tile render (for example, a sidebar thumbnail)
+    /// that runs only when no primary viewport tile render is waiting.
+    #[must_use]
+    pub fn render_background(
+        &self,
+        request: TileRequest,
+        reply: impl FnOnce(Result<RenderedTile>) + Send + 'static,
+    ) -> RenderTicket {
+        self.push_render(request, true, reply)
+    }
+
+    fn push_render(
+        &self,
+        request: TileRequest,
+        background: bool,
+        reply: impl FnOnce(Result<RenderedTile>) + Send + 'static,
+    ) -> RenderTicket {
         let cancelled = Arc::new(AtomicBool::new(false));
         let (lock, condvar) = &*self.queue;
         let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.renders.retain(|job| match job {
+        let target = if background {
+            &mut queue.background_renders
+        } else {
+            &mut queue.renders
+        };
+        target.retain(|job| match job {
             Job::Render { cancelled, .. } => !cancelled.load(Ordering::Acquire),
             _ => true,
         });
-        queue.renders.push(Job::Render {
+        target.push(Job::Render {
             request,
             cancelled: cancelled.clone(),
             reply: Box::new(reply),
@@ -256,6 +300,9 @@ fn run(pdfium: &Pdfium, queue: &(Mutex<Queue>, Condvar)) {
                 if let Some(job) = queue.renders.pop() {
                     break job;
                 }
+                if let Some(job) = queue.background_renders.pop() {
+                    break job;
+                }
                 queue = condvar
                     .wait(queue)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -306,7 +353,7 @@ fn open_document<'p>(
     let document = pdfium
         .load_pdf_from_byte_vec(bytes, None)
         .map_err(|error| anyhow!("Pdfium could not parse the document: {error}"))?;
-    let pages = document
+    let pages: Vec<PageDimensions> = document
         .pages()
         .iter()
         .map(|page| PageDimensions::new(page.width().value, page.height().value))
@@ -316,6 +363,7 @@ fn open_document<'p>(
         .get(PdfDocumentMetadataTagType::Title)
         .map(|tag| tag.value().trim().to_string())
         .filter(|title| !title.is_empty());
+    let outline = extract_outline(&document, pages.len());
     let has_form = document.form().is_some();
     documents.insert(
         id,
@@ -326,7 +374,76 @@ fn open_document<'p>(
             document,
         },
     );
-    Ok(DocumentInfo { id, pages, title })
+    Ok(DocumentInfo {
+        id,
+        pages,
+        title,
+        outline,
+    })
+}
+
+fn extract_outline(document: &PdfDocument<'_>, page_count: usize) -> Vec<OutlineItem> {
+    let mut visited = 0usize;
+    let Some(root) = document.bookmarks().root() else {
+        return Vec::new();
+    };
+    collect_bookmark_siblings(Some(root), page_count, 0, &mut visited)
+}
+
+fn collect_bookmark_siblings(
+    mut current: Option<PdfBookmark<'_>>,
+    page_count: usize,
+    depth: usize,
+    visited: &mut usize,
+) -> Vec<OutlineItem> {
+    if depth >= MAX_OUTLINE_DEPTH {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    while let Some(bookmark) = current {
+        if *visited >= MAX_OUTLINE_NODES {
+            break;
+        }
+        *visited += 1;
+
+        let raw_title = bookmark.title().unwrap_or_default();
+        let title = raw_title.trim().to_string();
+        let page_index = bookmark_page_index(&bookmark, page_count);
+        let children =
+            collect_bookmark_siblings(bookmark.first_child(), page_count, depth + 1, visited);
+
+        if !title.is_empty() || !children.is_empty() {
+            items.push(OutlineItem {
+                title: if title.is_empty() {
+                    "(Untitled)".to_string()
+                } else {
+                    title
+                },
+                page_index,
+                children,
+            });
+        }
+
+        current = bookmark.next_sibling();
+    }
+    items
+}
+
+fn bookmark_page_index(bookmark: &PdfBookmark<'_>, page_count: usize) -> Option<usize> {
+    let page_index = bookmark
+        .destination()
+        .and_then(|destination| destination.page_index().ok())
+        .or_else(|| {
+            let action = bookmark.action()?;
+            action
+                .as_local_destination_action()?
+                .destination()
+                .ok()?
+                .page_index()
+                .ok()
+        })?;
+    let page_index = usize::from(page_index);
+    (page_index < page_count).then_some(page_index)
 }
 
 fn render_tile(document: &mut OpenDocument<'_>, request: &TileRequest) -> Result<RenderedTile> {

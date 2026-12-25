@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -13,8 +14,9 @@ use gpui::{
     AnyElement, App, Bounds, BoxShadow, ContentMask, Context, Corners, Element, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollWheelEvent,
-    Style, Styled, Task, WeakEntity, Window, actions, div, fill, hsla, outline, point, px, size,
+    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollStrategy,
+    ScrollWheelEvent, Style, Styled, Task, UniformListScrollHandle, WeakEntity, Window, actions,
+    div, fill, hsla, img, outline, point, px, size, uniform_list,
 };
 use image::{Frame, RgbaImage};
 use language::File as _;
@@ -40,6 +42,10 @@ use crate::{
     pdf_item::{PdfItem, PdfItemEvent},
     persistence::PdfViewerDb,
     scroll::PdfScrollHandle,
+    sidebar::{
+        CachedThumbnail, PendingThumbnail, SIDEBAR_WIDTH, SidebarTab, ThumbnailCache, ThumbnailKey,
+        active_outline_row, flatten_outline, thumbnail_box_height, thumbnail_display_size,
+    },
 };
 
 actions!(
@@ -73,6 +79,12 @@ actions!(
         ScrollPageDown,
         /// Edit the current page number to jump to a page.
         GoToPage,
+        /// Show or hide the PDF sidebar (thumbnails and table of contents).
+        ToggleSidebar,
+        /// Show page thumbnails in the PDF sidebar (or hide if already active).
+        ShowThumbnails,
+        /// Show the table of contents in the PDF sidebar (or hide if already active).
+        ShowOutline,
     ]
 );
 
@@ -163,6 +175,10 @@ impl TileCache {
 struct SerializedViewState {
     zoom_mode: ZoomMode,
     anchor: Option<PageAnchor>,
+    #[serde(default)]
+    sidebar_open: bool,
+    #[serde(default)]
+    sidebar_tab: SidebarTab,
 }
 
 pub enum PdfViewEvent {
@@ -188,6 +204,12 @@ pub struct PdfView {
     drag_position: Option<Point<Pixels>>,
     tiles: TileCache,
     page_edit_requested: bool,
+    sidebar_open: bool,
+    sidebar_tab: SidebarTab,
+    thumbnails: ThumbnailCache,
+    thumbnail_scroll: UniformListScrollHandle,
+    outline_scroll: UniformListScrollHandle,
+    collapsed_outline_nodes: HashSet<usize>,
 }
 
 impl PdfView {
@@ -206,8 +228,11 @@ impl PdfView {
             }
         })
         .detach();
-        cx.on_release_in(window, |this, window, _| this.tiles.clear(window))
-            .detach();
+        cx.on_release_in(window, |this, window, _| {
+            this.tiles.clear(window);
+            this.thumbnails.clear(window);
+        })
+        .detach();
 
         Self {
             pdf_item,
@@ -225,6 +250,12 @@ impl PdfView {
             drag_position: None,
             tiles: TileCache::default(),
             page_edit_requested: false,
+            sidebar_open: false,
+            sidebar_tab: SidebarTab::Thumbnails,
+            thumbnails: ThumbnailCache::default(),
+            thumbnail_scroll: UniformListScrollHandle::new(),
+            outline_scroll: UniformListScrollHandle::new(),
+            collapsed_outline_nodes: HashSet::new(),
         }
     }
 
@@ -237,9 +268,13 @@ impl PdfView {
     ) {
         match event {
             PdfItemEvent::FileHandleChanged => cx.emit(PdfViewEvent::TitleChanged),
-            // Old tiles stay cached and keep being drawn as placeholders until the
-            // re-rendered tiles arrive, so a reload doesn't flash.
-            PdfItemEvent::Reloaded => self.tiles.failed.clear(),
+            // Old tiles and thumbnails stay cached as placeholders until the
+            // re-rendered ones arrive, so a reload doesn't flash.
+            PdfItemEvent::Reloaded => {
+                self.tiles.failed.clear();
+                self.thumbnails.failed.clear();
+                self.collapsed_outline_nodes.clear();
+            }
         }
         cx.notify();
     }
@@ -268,6 +303,62 @@ impl PdfView {
 
     pub fn zoom_mode(&self) -> ZoomMode {
         self.zoom_mode
+    }
+
+    pub fn is_sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    pub fn sidebar_tab(&self) -> SidebarTab {
+        self.sidebar_tab
+    }
+
+    pub fn set_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.sidebar_tab = tab;
+        if tab == SidebarTab::Thumbnails {
+            self.thumbnail_scroll
+                .scroll_to_item(self.current_page(), ScrollStrategy::Center);
+        }
+        self.state_changed(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open {
+            self.thumbnails.pending.clear();
+        } else if self.sidebar_tab == SidebarTab::Thumbnails {
+            self.thumbnail_scroll
+                .scroll_to_item(self.current_page(), ScrollStrategy::Center);
+        }
+        self.state_changed(cx);
+        cx.notify();
+    }
+
+    pub fn show_thumbnails(&mut self, _: &ShowThumbnails, _: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_open && self.sidebar_tab == SidebarTab::Thumbnails {
+            self.sidebar_open = false;
+            self.thumbnails.pending.clear();
+        } else {
+            self.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::Thumbnails;
+            self.thumbnail_scroll
+                .scroll_to_item(self.current_page(), ScrollStrategy::Center);
+        }
+        self.state_changed(cx);
+        cx.notify();
+    }
+
+    pub fn show_outline(&mut self, _: &ShowOutline, _: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_open && self.sidebar_tab == SidebarTab::Outline {
+            self.sidebar_open = false;
+        } else {
+            self.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::Outline;
+        }
+        self.state_changed(cx);
+        cx.notify();
     }
 
     pub(crate) fn take_page_edit_request(&mut self) -> bool {
@@ -345,15 +436,20 @@ impl PdfView {
 
     pub fn go_to_page(&mut self, page_index: usize, cx: &mut Context<Self>) {
         let last = self.page_count(cx).saturating_sub(1);
+        let target_page = page_index.min(last);
         // Applied after layout, so it also works right after a zoom change.
         self.pending_anchor = Some((
             PageAnchor {
-                page_index: page_index.min(last),
+                page_index: target_page,
                 x: 0.,
                 y: 0.,
             },
             point(Pixels::ZERO, PAGE_GAP / 2.),
         ));
+        if self.sidebar_open && self.sidebar_tab == SidebarTab::Thumbnails {
+            self.thumbnail_scroll
+                .scroll_to_item(target_page, ScrollStrategy::Nearest);
+        }
         self.state_changed(cx);
         cx.notify();
     }
@@ -494,11 +590,15 @@ impl PdfView {
         SerializedViewState {
             zoom_mode: self.zoom_mode,
             anchor,
+            sidebar_open: self.sidebar_open,
+            sidebar_tab: self.sidebar_tab,
         }
     }
 
     fn restore_state(&mut self, state: SerializedViewState) {
         self.zoom_mode = state.zoom_mode;
+        self.sidebar_open = state.sidebar_open;
+        self.sidebar_tab = state.sidebar_tab;
         if let Some(anchor) = state.anchor {
             self.pending_anchor = Some((anchor, point(Pixels::ZERO, PAGE_GAP / 2.)));
         }
@@ -748,6 +848,425 @@ impl PdfView {
             _task: task,
         })
     }
+
+    fn request_thumbnail(
+        &self,
+        key: ThumbnailKey,
+        request: TileRequest,
+        cx: &mut Context<Self>,
+    ) -> Option<PendingThumbnail> {
+        let worker = PdfWorker::global().log_err()?;
+        let (tx, rx) = oneshot::channel();
+        let ticket = worker.render_background(request, move |result| {
+            tx.send(result).ok();
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = rx.await.context("thumbnail render was cancelled");
+            let image = result.and_then(|result| result).and_then(|rendered| {
+                render_image(rendered).context("thumbnail buffer has the wrong size")
+            });
+            this.update(cx, |this, cx| {
+                this.thumbnails.pending.remove(&key);
+                match image {
+                    Ok(image) => {
+                        this.thumbnails.tiles.insert(
+                            key,
+                            CachedThumbnail {
+                                image: Arc::new(image),
+                                width: key.width,
+                                height: key.height,
+                                last_used: this.thumbnails.frame,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        log::error!("failed to render PDF thumbnail {key:?}: {error:#}");
+                        this.thumbnails.failed.insert(key);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        Some(PendingThumbnail {
+            _ticket: ticket,
+            _task: task,
+        })
+    }
+
+    fn toggle_outline_node(&mut self, node_id: usize, cx: &mut Context<Self>) {
+        if !self.collapsed_outline_nodes.remove(&node_id) {
+            self.collapsed_outline_nodes.insert(node_id);
+        }
+        cx.notify();
+    }
+
+    fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let active_tab = self.sidebar_tab;
+        let has_outline = !self.pdf_item.read(cx).document().outline.is_empty();
+        let body = match active_tab {
+            SidebarTab::Thumbnails => self.render_thumbnails_sidebar(window, cx),
+            SidebarTab::Outline => self.render_outline_sidebar(window, cx),
+        };
+
+        let border_color = cx.theme().colors().border_variant;
+        let panel_bg = cx.theme().colors().panel_background;
+        let selected_bg = cx.theme().colors().element_selected;
+        let hover_bg = cx.theme().colors().ghost_element_hover;
+
+        let tab_button = |id: &'static str,
+                          icon: IconName,
+                          label: &'static str,
+                          tab: SidebarTab,
+                          muted_when_empty: bool| {
+            let selected = active_tab == tab;
+            let color = if selected {
+                Color::Default
+            } else if muted_when_empty {
+                Color::Disabled
+            } else {
+                Color::Muted
+            };
+            h_flex()
+                .id(id)
+                .flex_1()
+                .h(px(24.))
+                .px_1p5()
+                .gap_1()
+                .justify_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .when(selected, |this| this.bg(selected_bg))
+                .when(!selected, |this| this.hover(move |s| s.bg(hover_bg)))
+                .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                .child(Label::new(label).size(LabelSize::XSmall).color(color))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_sidebar_tab(tab, cx);
+                }))
+        };
+
+        v_flex()
+            .id("pdf-sidebar")
+            .w(SIDEBAR_WIDTH)
+            .h_full()
+            .flex_shrink_0()
+            .bg(panel_bg)
+            .border_r_1()
+            .border_color(border_color)
+            .child(
+                h_flex()
+                    .h(px(34.))
+                    .w_full()
+                    .px_1p5()
+                    .gap_1()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border_color)
+                    .child(tab_button(
+                        "pdf-sidebar-tab-thumbnails",
+                        IconName::FileMultiple,
+                        "Pages",
+                        SidebarTab::Thumbnails,
+                        false,
+                    ))
+                    .child(tab_button(
+                        "pdf-sidebar-tab-outline",
+                        IconName::ListTree,
+                        "Contents",
+                        SidebarTab::Outline,
+                        !has_outline,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn render_thumbnails_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let document = self.pdf_item.read(cx).document().clone();
+        let page_count = document.pages.len();
+        let box_height = thumbnail_box_height(&document.pages);
+        let row_height = px(box_height + 34.);
+        let current_page = self.current_page();
+
+        let list = uniform_list(
+            "pdf-thumbnails-list",
+            page_count,
+            cx.processor(move |this, range: Range<usize>, window, cx| {
+                let item = this.pdf_item.read(cx);
+                let document = item.document().clone();
+                let generation = item.generation();
+                let scale_factor = window.scale_factor();
+                let page_count = document.pages.len();
+
+                this.thumbnails.frame += 1;
+                let prefetch_start = range.start.saturating_sub(3);
+                let prefetch_end = (range.end + 3).min(page_count);
+                let mut wanted = HashSet::new();
+
+                for page_index in prefetch_start..prefetch_end {
+                    let dimensions = document.pages[page_index];
+                    let (logical_w, logical_h) = thumbnail_display_size(dimensions);
+                    let scale = (logical_w * scale_factor / dimensions.width.max(1.))
+                        .min(logical_h * scale_factor / dimensions.height.max(1.))
+                        .max(0.01);
+                    let pixel_w = (dimensions.width * scale).round().max(1.) as u32;
+                    let pixel_h = (dimensions.height * scale).round().max(1.) as u32;
+                    let key = ThumbnailKey {
+                        generation,
+                        page_index,
+                        width: pixel_w,
+                        height: pixel_h,
+                    };
+                    wanted.insert(key);
+                    if !this.thumbnails.tiles.contains_key(&key)
+                        && !this.thumbnails.pending.contains_key(&key)
+                        && !this.thumbnails.failed.contains(&key)
+                    {
+                        let request = TileRequest {
+                            document: document.id,
+                            page_index,
+                            scale,
+                            x: 0,
+                            y: 0,
+                            width: pixel_w,
+                            height: pixel_h,
+                        };
+                        if let Some(pending) = this.request_thumbnail(key, request, cx) {
+                            this.thumbnails.pending.insert(key, pending);
+                        }
+                    }
+                }
+                this.thumbnails
+                    .pending
+                    .retain(|key, _| wanted.contains(key));
+                this.thumbnails.evict(window);
+
+                let accent = cx.theme().colors().border_focused;
+                let border = cx.theme().colors().border_variant;
+                let hover_bg = cx.theme().colors().ghost_element_hover;
+
+                range
+                    .map(|page_index| {
+                        let dimensions = document.pages[page_index];
+                        let (logical_w, logical_h) = thumbnail_display_size(dimensions);
+                        let scale = (logical_w * scale_factor / dimensions.width.max(1.))
+                            .min(logical_h * scale_factor / dimensions.height.max(1.))
+                            .max(0.01);
+                        let pixel_w = (dimensions.width * scale).round().max(1.) as u32;
+                        let pixel_h = (dimensions.height * scale).round().max(1.) as u32;
+                        let key = ThumbnailKey {
+                            generation,
+                            page_index,
+                            width: pixel_w,
+                            height: pixel_h,
+                        };
+                        let image = this.thumbnails.image_for_page(key);
+                        let is_current = page_index == current_page;
+
+                        let paper = div()
+                            .w(px(logical_w))
+                            .h(px(logical_h))
+                            .bg(gpui::white())
+                            .rounded(px(2.))
+                            .overflow_hidden()
+                            .border_2()
+                            .border_color(if is_current { accent } else { border })
+                            .shadow_sm()
+                            .when_some(image, |paper, image| {
+                                paper.child(img(image).w(px(logical_w)).h(px(logical_h)))
+                            });
+
+                        v_flex()
+                            .id(("pdf-thumbnail", page_index))
+                            .w_full()
+                            .h(row_height)
+                            .px_2()
+                            .py_1()
+                            .gap_1()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.go_to_page(page_index, cx);
+                                window.focus(&this.focus_handle, cx);
+                            }))
+                            .child(
+                                div()
+                                    .h(px(box_height))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(paper),
+                            )
+                            .child(
+                                Label::new((page_index + 1).to_string())
+                                    .size(LabelSize::XSmall)
+                                    .color(if is_current {
+                                        Color::Accent
+                                    } else {
+                                        Color::Muted
+                                    }),
+                            )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.thumbnail_scroll);
+
+        div()
+            .size_full()
+            .relative()
+            .child(list)
+            .vertical_scrollbar_for(&self.thumbnail_scroll, window, cx)
+            .into_any_element()
+    }
+
+    fn render_outline_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let document = self.pdf_item.read(cx).document().clone();
+        if document.outline.is_empty() {
+            return v_flex()
+                .size_full()
+                .px_3()
+                .gap_2()
+                .items_center()
+                .justify_center()
+                .child(
+                    Label::new("No Table of Contents")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(
+                    Button::new("pdf-outline-empty-thumbnails", "Show Thumbnails")
+                        .style(ButtonStyle::Subtle)
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_sidebar_tab(SidebarTab::Thumbnails, cx);
+                        })),
+                )
+                .into_any_element();
+        }
+
+        let rows = Arc::new(flatten_outline(
+            &document.outline,
+            &self.collapsed_outline_nodes,
+        ));
+        let active_row = active_outline_row(&rows, self.current_page());
+        let row_count = rows.len();
+
+        let list = uniform_list(
+            "pdf-outline-list",
+            row_count,
+            cx.processor(move |_this, range: Range<usize>, _window, cx| {
+                let selected_bg = cx.theme().colors().element_selected;
+                let hover_bg = cx.theme().colors().ghost_element_hover;
+
+                range
+                    .map(|row_index| {
+                        let row = &rows[row_index];
+                        let node_id = row.node_id;
+                        let page_index = row.page_index;
+                        let is_active = active_row == Some(row_index);
+                        let indent = px(6. + (row.depth.min(6) as f32) * 12.);
+
+                        let chevron: AnyElement = if row.has_children {
+                            div()
+                                .id(("pdf-outline-toggle", node_id))
+                                .w(px(16.))
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .rounded_xs()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_outline_node(node_id, cx);
+                                }))
+                                .child(
+                                    Icon::new(if row.is_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                                )
+                                .into_any_element()
+                        } else {
+                            div().w(px(16.)).flex_shrink_0().into_any_element()
+                        };
+
+                        h_flex()
+                            .id(("pdf-outline-row", node_id))
+                            .w_full()
+                            .h(px(26.))
+                            .pl(indent)
+                            .pr_2()
+                            .gap_1()
+                            .items_center()
+                            .when(is_active, |this| this.bg(selected_bg))
+                            .when(!is_active, |this| this.hover(move |s| s.bg(hover_bg)))
+                            .when_some(page_index, |this, target| {
+                                this.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.go_to_page(target, cx);
+                                        window.focus(&this.focus_handle, cx);
+                                    },
+                                ))
+                            })
+                            .child(chevron)
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().child(
+                                    Label::new(row.title.clone())
+                                        .size(LabelSize::Small)
+                                        .color(if is_active {
+                                            Color::Accent
+                                        } else {
+                                            Color::Default
+                                        })
+                                        .line_clamp(1),
+                                ),
+                            )
+                            .when_some(page_index, |this, target| {
+                                this.child(
+                                    Label::new((target + 1).to_string())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.outline_scroll);
+
+        div()
+            .size_full()
+            .relative()
+            .child(list)
+            .vertical_scrollbar_for(&self.outline_scroll, window, cx)
+            .into_any_element()
+    }
 }
 
 fn render_image(tile: RenderedTile) -> Option<RenderImage> {
@@ -900,47 +1419,62 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::scroll_page_up))
             .on_action(cx.listener(Self::scroll_page_down))
             .on_action(cx.listener(Self::go_to_page_action))
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::show_thumbnails))
+            .on_action(cx.listener(Self::show_outline))
             .on_action(cx.listener(Self::reveal_in_file_manager))
             .size_full()
             .bg(cx.theme().colors().background)
             .child(
-                div()
-                    .id("pdf-pages")
+                h_flex()
                     .size_full()
-                    .overflow_hidden()
-                    .cursor(if is_dragging {
-                        gpui::CursorStyle::ClosedHand
-                    } else {
-                        gpui::CursorStyle::Arrow
+                    .when(self.sidebar_open, |this| {
+                        this.child(self.render_sidebar(window, cx))
                     })
-                    .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
-                    .on_pinch(cx.listener(Self::handle_pinch))
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
-                    .on_mouse_move(cx.listener(Self::handle_mouse_move))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Middle,
-                        cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Middle,
-                        cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
-                    )
-                    .child(PagesElement { view: cx.entity() })
-                    .custom_scrollbars(
-                        Scrollbars::new(ScrollAxes::Both)
-                            .tracked_scroll_handle(&self.scroll)
-                            .tracked_entity(cx.entity_id()),
-                        window,
-                        cx,
+                    .child(
+                        div()
+                            .id("pdf-pages")
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .cursor(if is_dragging {
+                                gpui::CursorStyle::ClosedHand
+                            } else {
+                                gpui::CursorStyle::Arrow
+                            })
+                            .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
+                            .on_pinch(cx.listener(Self::handle_pinch))
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(Self::handle_mouse_down),
+                            )
+                            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Middle,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Middle,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
+                            )
+                            .child(PagesElement { view: cx.entity() })
+                            .custom_scrollbars(
+                                Scrollbars::new(ScrollAxes::Both)
+                                    .tracked_scroll_handle(&self.scroll)
+                                    .tracked_entity(cx.entity_id()),
+                                window,
+                                cx,
+                            ),
                     ),
             )
     }

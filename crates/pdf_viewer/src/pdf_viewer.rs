@@ -6,6 +6,7 @@ mod pdf_item;
 mod pdf_view;
 mod persistence;
 mod scroll;
+mod sidebar;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod toolbar;
@@ -15,6 +16,7 @@ use gpui::App;
 pub use layout::ZoomMode;
 pub use pdf_item::{PdfItem, PdfItemEvent};
 pub use pdf_view::*;
+pub use sidebar::SidebarTab;
 pub use toolbar::PdfViewToolbarControls;
 
 pub fn init(cx: &mut App) {

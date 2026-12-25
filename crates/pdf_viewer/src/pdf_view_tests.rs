@@ -571,3 +571,94 @@ async fn reopens_a_pdf_in_a_remote_project_from_its_saved_path(
         assert_eq!(project.read(cx).worktrees(cx).count(), 1);
     });
 }
+
+#[gpui::test]
+async fn sidebar_renders_thumbnails_and_extracts_nested_outline(cx: &mut TestAppContext) {
+    if let Err(error) = pdfium_worker::PdfWorker::global() {
+        eprintln!("skipping: {error}");
+        return;
+    }
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let fs = FakeFs::new(cx.executor());
+    fs.create_dir(Path::new("/root")).await.unwrap();
+    fs.insert_file("/root/outlined.pdf", crate::test_support::outlined_pdf())
+        .await;
+    let project = Project::test(fs, [Path::new("/root")], cx).await;
+    let worktree_id = cx.update(|cx| project.read(cx).worktrees(cx).next().unwrap().read(cx).id());
+    let path = ProjectPath {
+        worktree_id,
+        path: rel_path("outlined.pdf").into(),
+    };
+    let pdf_item = cx
+        .update(|cx| <PdfItem as project::ProjectItem>::try_open(&project, &path, cx))
+        .expect("PDF should be claimed")
+        .await
+        .expect("outlined PDF should open");
+
+    // Verify nested bookmarks with both `/Dest` and `/GoTo` actions were extracted.
+    cx.read(|cx| {
+        let outline = &pdf_item.read(cx).document().outline;
+        assert_eq!(outline.len(), 2);
+        assert_eq!(outline[0].title, "Chapter 1");
+        assert_eq!(outline[0].page_index, Some(0));
+        assert_eq!(outline[0].children.len(), 1);
+        assert_eq!(outline[0].children[0].title, "Section 1.1");
+        assert_eq!(outline[0].children[0].page_index, Some(1));
+        assert_eq!(outline[1].title, "Chapter 2");
+        assert_eq!(outline[1].page_index, Some(2));
+    });
+
+    let (view, cx) =
+        cx.add_window_view(|window, cx| PdfView::new(pdf_item, project.clone(), window, cx));
+    draw_until_rendered(&view, cx);
+
+    // Sidebar starts closed and renders no thumbnails until opened.
+    cx.read(|cx| {
+        assert!(!view.read(cx).is_sidebar_open());
+        assert!(view.read(cx).thumbnails.tiles.is_empty());
+    });
+
+    // Open Thumbnails tab and wait for background thumbnail renders.
+    view.update_in(cx, |view, window, cx| {
+        view.show_thumbnails(&ShowThumbnails, window, cx);
+    });
+    for _ in 0..200 {
+        draw(cx);
+        let done = cx.read(|cx| {
+            let view = view.read(cx);
+            view.thumbnails.pending.is_empty() && !view.thumbnails.tiles.is_empty()
+        });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.read(|cx| {
+        let view = view.read(cx);
+        assert!(view.is_sidebar_open());
+        assert_eq!(view.sidebar_tab(), SidebarTab::Thumbnails);
+        assert_eq!(view.thumbnails.tiles.len(), 3);
+    });
+
+    // Switch to Outline tab, verify state persistence round-trip, and close.
+    view.update_in(cx, |view, window, cx| {
+        view.show_outline(&ShowOutline, window, cx);
+    });
+    draw(cx);
+    let saved = cx.read(|cx| {
+        let view = view.read(cx);
+        assert!(view.is_sidebar_open());
+        assert_eq!(view.sidebar_tab(), SidebarTab::Outline);
+        view.serialized_state()
+    });
+    assert!(saved.sidebar_open);
+    assert_eq!(saved.sidebar_tab, SidebarTab::Outline);
+
+    // Calling ShowOutline again collapses the sidebar.
+    view.update_in(cx, |view, window, cx| {
+        view.show_outline(&ShowOutline, window, cx);
+    });
+    cx.read(|cx| assert!(!view.read(cx).is_sidebar_open()));
+}

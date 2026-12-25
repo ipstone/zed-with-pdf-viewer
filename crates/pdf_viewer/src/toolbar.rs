@@ -7,7 +7,10 @@ use workspace::{ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, item::It
 
 use crate::{
     layout::ZoomMode,
-    pdf_view::{ActualSize, FitPage, FitWidth, NextPage, PdfView, PreviousPage, ZoomIn, ZoomOut},
+    pdf_view::{
+        ActualSize, FitPage, FitWidth, NextPage, PdfView, PreviousPage, ToggleSidebar, ZoomIn,
+        ZoomOut,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +164,7 @@ impl Render for PdfViewToolbarControls {
         let focus_handle = view.focus_handle(cx);
         let page_count = view.page_count(cx);
         let current_page = view.current_page();
+        let sidebar_open = view.is_sidebar_open();
         let zoom_mode = view.zoom_mode();
         let zoom_percent = (view.zoom() * 100.).round() as u32;
 
@@ -178,6 +182,20 @@ impl Render for PdfViewToolbarControls {
 
         h_flex()
             .gap_1()
+            .child(
+                button(
+                    "pdf-toggle-sidebar",
+                    if sidebar_open {
+                        IconName::ThreadsSidebarLeftOpen
+                    } else {
+                        IconName::ThreadsSidebarLeftClosed
+                    },
+                    "Toggle Sidebar",
+                    ToggleSidebar.boxed_clone(),
+                )
+                .toggle_state(sidebar_open),
+            )
+            .child(Divider::vertical())
             .child(
                 button(
                     "pdf-previous-page",
