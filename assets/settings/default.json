@@ -1370,6 +1370,12 @@
     //
     // Default: true
     "prevent_idle_sleep": true,
+    // Whether to create git checkpoints before and after each agent turn so edits can be restored.
+    // Disabling this skips git index snapshots on every message, speeding up remote SSH workspaces
+    // and large repositories.
+    //
+    // Default: true
+    "enable_checkpoints": true,
     // Whether to have edit cards in the agent panel expanded, showing a preview of the full diff.
     //
     // Default: true

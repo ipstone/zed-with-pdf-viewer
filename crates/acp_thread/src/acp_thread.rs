@@ -1923,6 +1923,10 @@ pub struct MessageContent {
     source_blocks: Vec<acp_v2::ContentBlock>,
     source_version: MessageContentVersion,
     blocks: Vec<RenderedMessageBlock>,
+    /// True when `source_blocks` contains content that has not yet been parsed
+    /// into `blocks` (used to skip Markdown parsing for collapsed thinking
+    /// blocks until they are expanded or settings change).
+    has_unrendered_source: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1942,13 +1946,16 @@ impl Default for MessageContent {
             source_blocks: Vec::new(),
             source_version: MessageContentVersion::next(),
             blocks: Vec::new(),
+            has_unrendered_source: false,
         }
     }
 }
 
 impl PartialEq for MessageContent {
     fn eq(&self, other: &Self) -> bool {
-        self.source_blocks == other.source_blocks && self.blocks == other.blocks
+        self.source_blocks == other.source_blocks
+            && self.blocks == other.blocks
+            && self.has_unrendered_source == other.has_unrendered_source
     }
 }
 
@@ -1973,6 +1980,50 @@ impl MessageContent {
         let mut content = Self::default();
         content.append(block, language_registry, path_style, cx);
         content
+    }
+
+    /// Creates a `MessageContent` that stores the source block without parsing
+    /// it into rendered Markdown entities until [`Self::ensure_rendered`] is called.
+    pub fn new_deferred(block: acp_v2::ContentBlock) -> Self {
+        Self {
+            source_blocks: vec![block],
+            source_version: MessageContentVersion::next(),
+            blocks: Vec::new(),
+            has_unrendered_source: true,
+        }
+    }
+
+    pub fn has_unrendered_source(&self) -> bool {
+        self.has_unrendered_source
+    }
+
+    fn append_deferred_block(&mut self, block: acp_v2::ContentBlock) {
+        self.source_blocks.push(block);
+        self.source_version = MessageContentVersion::next();
+        self.has_unrendered_source = true;
+    }
+
+    fn replace_deferred(&mut self, blocks: Vec<acp_v2::ContentBlock>) {
+        if self.source_blocks != blocks {
+            self.source_version = MessageContentVersion::next();
+        }
+        self.blocks.clear();
+        self.source_blocks = blocks;
+        self.has_unrendered_source = !self.source_blocks.is_empty();
+    }
+
+    pub fn ensure_rendered(
+        &mut self,
+        language_registry: &Arc<LanguageRegistry>,
+        path_style: PathStyle,
+        cx: &mut App,
+    ) {
+        if !self.has_unrendered_source {
+            return;
+        }
+        self.has_unrendered_source = false;
+        let blocks = std::mem::take(&mut self.source_blocks);
+        self.replace_blocks(blocks, language_registry, path_style, false, cx);
     }
 
     /// Original content blocks, including text not yet revealed by streaming.
@@ -2004,10 +2055,67 @@ impl MessageContent {
     }
 
     pub fn visible_content(&self, cx: &App) -> bool {
+        if self.has_unrendered_source {
+            return self.source_blocks.iter().any(|block| match block {
+                acp_v2::ContentBlock::Text(text) => !text.text.trim().is_empty(),
+                acp_v2::ContentBlock::Resource(resource) => {
+                    !ContentBlock::embedded_resource_text(resource)
+                        .trim()
+                        .is_empty()
+                }
+                acp_v2::ContentBlock::ResourceLink(_)
+                | acp_v2::ContentBlock::Image(_)
+                | acp_v2::ContentBlock::Audio(_)
+                | acp_v2::ContentBlock::Other(_) => true,
+                _ => true,
+            });
+        }
         self.blocks().any(|block| block.visible_content(cx))
     }
 
     pub fn to_markdown(&self, cx: &App) -> String {
+        if self.has_unrendered_source {
+            let mut parts: Vec<String> = Vec::new();
+            let mut pending_text = String::new();
+            for block in &self.source_blocks {
+                match block {
+                    acp_v2::ContentBlock::Text(text) => pending_text.push_str(&text.text),
+                    acp_v2::ContentBlock::ResourceLink(resource) => {
+                        if !pending_text.is_empty() {
+                            parts.push(std::mem::take(&mut pending_text));
+                        }
+                        if !resource.uri.is_empty() {
+                            parts.push(resource.uri.clone());
+                        }
+                    }
+                    acp_v2::ContentBlock::Image(_) => {
+                        if !pending_text.is_empty() {
+                            parts.push(std::mem::take(&mut pending_text));
+                        }
+                        parts.push("`Image`".to_string());
+                    }
+                    acp_v2::ContentBlock::Resource(resource) => {
+                        if !pending_text.is_empty() {
+                            parts.push(std::mem::take(&mut pending_text));
+                        }
+                        let label = match &resource.resource {
+                            acp_v2::EmbeddedResourceResource::TextResourceContents(text) => {
+                                ContentBlock::text_resource_markdown(text)
+                            }
+                            _ => ContentBlock::embedded_resource_label(resource).to_string(),
+                        };
+                        if !label.is_empty() {
+                            parts.push(label);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !pending_text.is_empty() {
+                parts.push(pending_text);
+            }
+            return parts.join("\n\n");
+        }
         self.blocks()
             .map(|block| block.to_markdown(cx))
             .filter(|text| !text.is_empty())
@@ -2155,6 +2263,7 @@ impl MessageContent {
         prompt: bool,
         cx: &mut App,
     ) {
+        self.has_unrendered_source = false;
         if self.source_blocks != blocks {
             self.source_version = MessageContentVersion::next();
         }
@@ -3473,10 +3582,11 @@ struct StreamingTextBuffer {
 
 impl StreamingTextBuffer {
     /// The number of milliseconds between each timer tick, controlling how quickly
-    /// text is revealed.
-    const TASK_UPDATE_MS: u64 = 16;
+    /// text is revealed. A 40 ms cadence batches bursts of incoming ACP chunks and
+    /// cuts full Markdown re-parse frequency on long responses while staying responsive.
+    const TASK_UPDATE_MS: u64 = 40;
     /// The time in milliseconds to reveal the entire pending text.
-    const REVEAL_TARGET: f32 = 200.0;
+    const REVEAL_TARGET: f32 = 40.0;
 
     fn reveal(&mut self, entries: &[AgentThreadEntry], max_bytes: usize, cx: &mut App) -> bool {
         let Some(content) = self.target.content(entries) else {
@@ -3645,6 +3755,9 @@ impl AcpThread {
         });
         let idle_sleep_settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
             this.update_idle_sleep_prevention(cx);
+            if !Self::should_defer_thought_rendering(cx) {
+                this.ensure_all_thoughts_rendered(cx);
+            }
         });
         let idle_sleep_event_subscription =
             cx.subscribe_self(|this, event: &AcpThreadEvent, cx| match event {
@@ -3686,7 +3799,8 @@ impl AcpThread {
                     RepositoryEvent::StatusesChanged | RepositoryEvent::HeadChanged,
                     _
                 )
-            ) {
+            ) && Self::checkpoints_enabled(cx)
+            {
                 this.update_last_checkpoint_if_changed_task =
                     Some(this.update_last_checkpoint_if_changed(cx));
             }
@@ -4443,9 +4557,15 @@ impl AcpThread {
             MaybeUndefined::Null => Some(Vec::new()),
             MaybeUndefined::Value(content) => Some(content),
         };
+        let defer_thought =
+            kind == MessageKind::Thought && Self::should_defer_thought_rendering(cx);
         if let Some(replacement) = replacement {
             if kind == MessageKind::User {
                 message_content.replace_prompt(replacement, &language_registry, path_style, cx);
+            } else if defer_thought
+                && (message_content.has_unrendered_source() || message_content.blocks.is_empty())
+            {
+                message_content.replace_deferred(replacement);
             } else {
                 message_content.replace(replacement, &language_registry, path_style, cx);
             }
@@ -4473,6 +4593,22 @@ impl AcpThread {
         } = chunk;
         let previous_entry_count = self.entries.len();
         let location = self.keyed_message_location(kind, message_id, cx)?;
+        if kind == MessageKind::Thought && Self::should_defer_thought_rendering(cx) {
+            let (message_content, _) = location
+                .fields_mut(&mut self.entries)
+                .context("message disappeared during append")?;
+            if message_content.has_unrendered_source()
+                || (message_content.blocks.is_empty() && message_content.source_blocks.is_empty())
+            {
+                let was_visible = message_content.visible_content(cx);
+                message_content.append_deferred_block(content);
+                let became_visible = !was_visible && message_content.visible_content(cx);
+                if self.entries.len() != previous_entry_count || became_visible {
+                    self.emit_message_update(location, previous_entry_count, cx);
+                }
+                return Ok(());
+            }
+        }
         let content = match content {
             acp_v2::ContentBlock::Text(text) => {
                 let (content, _) = location
@@ -4763,6 +4899,38 @@ impl AcpThread {
         cx: &mut Context<Self>,
     ) {
         let path_style = self.project.read(cx).path_style(cx);
+        let defer_thought = is_thought && Self::should_defer_thought_rendering(cx);
+
+        // When thinking blocks default to collapsed, accumulate incoming thought
+        // chunks without parsing Markdown or spinning the streaming reveal timer
+        // until the user expands the block or changes `thinking_display`.
+        if defer_thought {
+            let entries_len = self.entries.len();
+            if let Some(AgentThreadEntry::AssistantMessage(AssistantMessage {
+                chunks,
+                indented: existing_indented,
+                ..
+            })) = self.entries.last_mut()
+                && *existing_indented == indented
+                && let Some(AssistantMessageChunk::Thought {
+                    identity: MessageIdentity::Legacy(existing_id),
+                    block,
+                    ..
+                }) = chunks.last_mut()
+                && can_merge_message_chunks(existing_id.as_ref(), message_id.as_ref())
+                && block.has_unrendered_source()
+            {
+                if existing_id.is_none() {
+                    *existing_id = message_id;
+                }
+                let was_visible = block.visible_content(cx);
+                block.append_deferred_block(chunk);
+                if !was_visible && block.visible_content(cx) {
+                    cx.emit(AcpThreadEvent::EntryUpdated(entries_len - 1));
+                }
+                return;
+            }
+        }
 
         // For text chunks going to an existing Markdown block, buffer for smooth
         // streaming instead of appending all at once which may feel more choppy.
@@ -4818,7 +4986,11 @@ impl AcpThread {
                     block.append(chunk, &language_registry, path_style, cx)
                 }
                 _ => {
-                    let block = MessageContent::new(chunk, &language_registry, path_style, cx);
+                    let block = if defer_thought {
+                        MessageContent::new_deferred(chunk)
+                    } else {
+                        MessageContent::new(chunk, &language_registry, path_style, cx)
+                    };
                     if is_thought {
                         chunks.push(AssistantMessageChunk::Thought {
                             identity: MessageIdentity::Legacy(message_id),
@@ -4835,7 +5007,11 @@ impl AcpThread {
                 }
             }
         } else {
-            let block = MessageContent::new(chunk, &language_registry, path_style, cx);
+            let block = if defer_thought {
+                MessageContent::new_deferred(chunk)
+            } else {
+                MessageContent::new(chunk, &language_registry, path_style, cx)
+            };
             let chunk = if is_thought {
                 AssistantMessageChunk::Thought {
                     identity: MessageIdentity::Legacy(message_id),
@@ -4858,6 +5034,67 @@ impl AcpThread {
                 }),
                 cx,
             );
+        }
+    }
+
+    fn checkpoints_enabled(cx: &App) -> bool {
+        let agent_enabled = AgentSettings::get_global(cx).enable_checkpoints;
+        let git_disabled = cx
+            .global::<SettingsStore>()
+            .merged_settings()
+            .git
+            .as_ref()
+            .and_then(|git| git.enabled.as_ref())
+            .and_then(|enabled| enabled.disable_git)
+            .unwrap_or(false);
+        agent_enabled && !git_disabled
+    }
+
+    fn should_defer_thought_rendering(cx: &App) -> bool {
+        AgentSettings::get_global(cx).thinking_display
+            == settings::ThinkingBlockDisplay::AlwaysCollapsed
+    }
+
+    pub fn ensure_thought_rendered(
+        &mut self,
+        entry_ix: usize,
+        chunk_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let language_registry = self.project.read(cx).languages().clone();
+        let path_style = self.project.read(cx).path_style(cx);
+        if let Some(AgentThreadEntry::AssistantMessage(message)) = self.entries.get_mut(entry_ix)
+            && let Some(AssistantMessageChunk::Thought { block, .. }) =
+                message.chunks.get_mut(chunk_ix)
+            && block.has_unrendered_source()
+        {
+            block.ensure_rendered(&language_registry, path_style, cx);
+            cx.emit(AcpThreadEvent::EntryUpdated(entry_ix));
+        }
+    }
+
+    pub fn ensure_all_thoughts_rendered(&mut self, cx: &mut Context<Self>) {
+        let language_registry = self.project.read(cx).languages().clone();
+        let path_style = self.project.read(cx).path_style(cx);
+        let mut updated = Vec::new();
+        for (entry_ix, entry) in self.entries.iter_mut().enumerate() {
+            if let AgentThreadEntry::AssistantMessage(message) = entry {
+                let mut entry_changed = false;
+                for chunk in &mut message.chunks {
+                    if let AssistantMessageChunk::Thought { block, .. } = chunk
+                        && block.has_unrendered_source()
+                    {
+                        block.ensure_rendered(&language_registry, path_style, cx);
+                        entry_changed = true;
+                    }
+                }
+                if entry_changed {
+                    updated.push(entry_ix);
+                }
+            }
+        }
+        for entry_ix in updated {
+            cx.emit(AcpThreadEvent::EntryUpdated(entry_ix));
         }
     }
 
@@ -6167,20 +6404,25 @@ impl AcpThread {
                 })
                 .ok();
 
-                let old_checkpoint = git_store
-                    .update(cx, |git, cx| git.checkpoint(cx))
-                    .await
-                    .context("failed to get old checkpoint")
-                    .log_err();
-                this.update(cx, |this, _cx| {
-                    if let Some((_ix, message)) = this.last_user_message() {
-                        message.checkpoint = old_checkpoint.map(|git_checkpoint| Checkpoint {
-                            git_checkpoint,
-                            show: false,
-                        });
-                    }
-                })
-                .ok();
+                if this
+                    .read_with(cx, |_, cx| Self::checkpoints_enabled(cx))
+                    .unwrap_or(false)
+                {
+                    let old_checkpoint = git_store
+                        .update(cx, |git, cx| git.checkpoint(cx))
+                        .await
+                        .context("failed to get old checkpoint")
+                        .log_err();
+                    this.update(cx, |this, _cx| {
+                        if let Some((_ix, message)) = this.last_user_message() {
+                            message.checkpoint = old_checkpoint.map(|git_checkpoint| Checkpoint {
+                                git_checkpoint,
+                                show: false,
+                            });
+                        }
+                    })
+                    .ok();
+                }
             }
 
             this.update(cx, |this, cx| {
@@ -6650,6 +6892,9 @@ impl AcpThread {
     }
 
     fn update_last_checkpoint_if_changed(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        if !Self::checkpoints_enabled(cx) {
+            return Task::ready(Ok(()));
+        }
         let Some(turn_id) = self.running_turn.as_ref().map(|turn| turn.id) else {
             return Task::ready(Ok(()));
         };
@@ -6721,6 +6966,9 @@ impl AcpThread {
     }
 
     fn update_last_checkpoint(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        if !Self::checkpoints_enabled(cx) {
+            return Task::ready(Ok(()));
+        }
         let git_store = self.project.read(cx).git_store().clone();
 
         let Some((_, message)) = self.last_user_message() else {
@@ -15327,6 +15575,255 @@ mod tests {
             );
         });
         assert_eq!(fs.files(), vec![Path::new(path!("/test/file-0"))]);
+    }
+
+    #[gpui::test]
+    async fn test_checkpoints_disabled_by_setting_and_disable_git(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/test"),
+            json!({
+                ".git": {}
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+
+        let next_filename = Arc::new(AtomicUsize::new(0));
+        let connection = Rc::new(FakeAgentConnection::new().on_user_message({
+            let next_filename = next_filename.clone();
+            let fs = fs.clone();
+            move |request, thread, mut cx| {
+                let fs = fs.clone();
+                let next_filename = next_filename.clone();
+                async move {
+                    let filename = format!("/test/file-{}", next_filename.fetch_add(1, SeqCst));
+                    fs.write(Path::new(&filename), b"changed").await?;
+                    let acp_v2::ContentBlock::Text(content) = &request.prompt[0] else {
+                        panic!("expected text content block");
+                    };
+                    thread.update(&mut cx, |thread, cx| {
+                        thread
+                            .handle_session_update(
+                                acp_v1::SessionUpdate::AgentMessageChunk(
+                                    acp_v1::ContentChunk::new(content.text.to_uppercase().into()),
+                                ),
+                                cx,
+                            )
+                            .unwrap();
+                    })?;
+                    Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn))
+                }
+                .boxed_local()
+            }
+        }));
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .unwrap();
+
+        // 1. Disabling `agent.enable_checkpoints` skips git checkpoint creation.
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.agent.get_or_insert_default().enable_checkpoints = Some(false);
+                });
+            });
+        });
+        cx.update(|cx| thread.update(cx, |thread, cx| thread.send(vec!["first".into()], cx)))
+            .await
+            .unwrap();
+        thread.read_with(cx, |thread, cx| {
+            let AgentThreadEntry::UserMessage(message) = &thread.entries[0] else {
+                panic!("expected user message");
+            };
+            assert!(message.checkpoint.is_none());
+            assert!(!thread.to_markdown(cx).contains("(checkpoint)"));
+        });
+
+        // 2. Setting `git.disable_git = true` also skips checkpoints even when `enable_checkpoints` is true.
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.agent.get_or_insert_default().enable_checkpoints = Some(true);
+                    content
+                        .git
+                        .get_or_insert_default()
+                        .enabled
+                        .get_or_insert_default()
+                        .disable_git = Some(true);
+                });
+            });
+        });
+        cx.update(|cx| thread.update(cx, |thread, cx| thread.send(vec!["second".into()], cx)))
+            .await
+            .unwrap();
+        thread.read_with(cx, |thread, cx| {
+            let AgentThreadEntry::UserMessage(message) = &thread.entries[2] else {
+                panic!("expected second user message");
+            };
+            assert!(message.checkpoint.is_none());
+            assert!(!thread.to_markdown(cx).contains("(checkpoint)"));
+        });
+
+        // 3. Re-enabling both restores normal checkpoint creation.
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content
+                        .git
+                        .get_or_insert_default()
+                        .enabled
+                        .get_or_insert_default()
+                        .disable_git = Some(false);
+                });
+            });
+        });
+        cx.update(|cx| thread.update(cx, |thread, cx| thread.send(vec!["third".into()], cx)))
+            .await
+            .unwrap();
+        thread.read_with(cx, |thread, cx| {
+            let AgentThreadEntry::UserMessage(message) = &thread.entries[4] else {
+                panic!("expected third user message");
+            };
+            assert!(message.checkpoint.as_ref().is_some_and(|cp| cp.show));
+            assert!(thread.to_markdown(cx).contains("## User (checkpoint)"));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_collapsed_thinking_blocks_defer_markdown_parsing_until_hydrated(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.agent.get_or_insert_default().thinking_display =
+                        Some(settings::ThinkingBlockDisplay::AlwaysCollapsed);
+                });
+            });
+        });
+
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .unwrap();
+
+        // Stream multiple legacy thinking chunks while `always_collapsed`.
+        thread.update(cx, |thread, cx| {
+            for part in ["Step 1. ", "Step 2. ", "Step 3."] {
+                thread
+                    .handle_session_update(
+                        acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                            part.into(),
+                        )),
+                        cx,
+                    )
+                    .unwrap();
+            }
+            assert!(thread.streaming_text_buffer.is_none());
+            let [AgentThreadEntry::AssistantMessage(message)] = thread.entries() else {
+                panic!("expected assistant message");
+            };
+            let [AssistantMessageChunk::Thought { block, .. }] = message.chunks.as_slice() else {
+                panic!("expected single thought chunk");
+            };
+            assert!(block.has_unrendered_source());
+            assert_eq!(block.blocks().len(), 0);
+            assert!(block.visible_content(cx));
+            assert_eq!(block.to_markdown(cx), "Step 1. Step 2. Step 3.");
+            assert!(
+                thread
+                    .to_markdown(cx)
+                    .contains("<thinking>\nStep 1. Step 2. Step 3.\n</thinking>")
+            );
+
+            // Expanding hydrates the thought once and switches subsequent chunks to live streaming.
+            thread.ensure_thought_rendered(0, 0, cx);
+            let [AgentThreadEntry::AssistantMessage(message)] = thread.entries() else {
+                panic!("expected assistant message");
+            };
+            let [AssistantMessageChunk::Thought { block, .. }] = message.chunks.as_slice() else {
+                panic!("expected single thought chunk");
+            };
+            assert!(!block.has_unrendered_source());
+            assert_eq!(block.blocks().len(), 1);
+            assert_eq!(block.to_markdown(cx), "Step 1. Step 2. Step 3.");
+
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                        " Step 4.".into(),
+                    )),
+                    cx,
+                )
+                .unwrap();
+            assert!(thread.streaming_text_buffer.is_some());
+            thread.flush_streaming_text(cx);
+            let [AgentThreadEntry::AssistantMessage(message)] = thread.entries() else {
+                panic!("expected assistant message");
+            };
+            let [AssistantMessageChunk::Thought { block, .. }] = message.chunks.as_slice() else {
+                panic!("expected single thought chunk");
+            };
+            assert_eq!(block.to_markdown(cx), "Step 1. Step 2. Step 3. Step 4.");
+
+            // Keyed (ACP v2) thought chunks also defer parsing while collapsed.
+            let thought_id = acp_v2::MessageId::new("thought-v2");
+            thread
+                .append_message_chunk(
+                    MessageKind::Thought,
+                    acp_v2::ContentChunk::new("Keyed ".into(), thought_id.clone()),
+                    cx,
+                )
+                .unwrap();
+            thread
+                .append_message_chunk(
+                    MessageKind::Thought,
+                    acp_v2::ContentChunk::new("thought".into(), thought_id),
+                    cx,
+                )
+                .unwrap();
+            assert!(thread.streaming_text_buffer.is_none());
+            let [AgentThreadEntry::AssistantMessage(message)] = thread.entries() else {
+                panic!("expected assistant message");
+            };
+            let AssistantMessageChunk::Thought { block, .. } = &message.chunks[1] else {
+                panic!("expected keyed thought chunk");
+            };
+            assert!(block.has_unrendered_source());
+            assert_eq!(block.blocks().len(), 0);
+            assert_eq!(block.to_markdown(cx), "Keyed thought");
+        });
+
+        // Switching `thinking_display` away from `always_collapsed` hydrates all deferred thoughts.
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.agent.get_or_insert_default().thinking_display =
+                        Some(settings::ThinkingBlockDisplay::Auto);
+                });
+            });
+        });
+        thread.read_with(cx, |thread, cx| {
+            let [AgentThreadEntry::AssistantMessage(message)] = thread.entries() else {
+                panic!("expected assistant message");
+            };
+            let AssistantMessageChunk::Thought { block, .. } = &message.chunks[1] else {
+                panic!("expected keyed thought chunk");
+            };
+            assert!(!block.has_unrendered_source());
+            assert_eq!(block.blocks().len(), 1);
+            assert_eq!(block.to_markdown(cx), "Keyed thought");
+        });
     }
 
     #[gpui::test(iterations = 10)]

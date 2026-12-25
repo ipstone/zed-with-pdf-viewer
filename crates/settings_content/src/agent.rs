@@ -351,6 +351,12 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub enable_feedback: Option<bool>,
+    /// Whether to create git checkpoints before and after each agent turn so edits can be restored.
+    /// Disabling checkpoints skips git index snapshots on every message, which speeds up remote
+    /// SSH workspaces and large repositories.
+    ///
+    /// Default: true
+    pub enable_checkpoints: Option<bool>,
     /// Whether to have edit cards in the agent panel expanded, showing a preview of the full diff.
     ///
     /// Default: true

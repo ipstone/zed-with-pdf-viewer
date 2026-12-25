@@ -8070,9 +8070,15 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.entry_view_state.update(cx, |state, cx| {
+        let is_open = self.entry_view_state.update(cx, |state, cx| {
             state.toggle_thinking_block_expansion(key, cx);
+            state.thinking_block_state(key, cx).0
         });
+        if is_open {
+            self.thread.update(cx, |thread, cx| {
+                thread.ensure_thought_rendered(key.0, key.1, cx);
+            });
+        }
         self.refresh_thread_search(window, cx);
         cx.notify();
     }

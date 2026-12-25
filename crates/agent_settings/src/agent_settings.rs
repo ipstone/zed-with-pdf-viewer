@@ -239,6 +239,7 @@ pub struct AgentSettings {
     pub model_parameters: Vec<LanguageModelParameters>,
     pub auto_compact: AutoCompactSettings,
     pub enable_feedback: bool,
+    pub enable_checkpoints: bool,
     pub expand_edit_card: bool,
     pub expand_terminal_card: bool,
     pub terminal_init_command: Option<String>,
@@ -833,6 +834,7 @@ impl Settings for AgentSettings {
                 }
             },
             enable_feedback: agent.enable_feedback.unwrap(),
+            enable_checkpoints: agent.enable_checkpoints.unwrap_or(true),
             expand_edit_card: agent.expand_edit_card.unwrap(),
             expand_terminal_card: agent.expand_terminal_card.unwrap(),
             terminal_init_command: agent
@@ -1110,6 +1112,33 @@ mod tests {
             });
             assert_eq!(
                 AgentSettings::get_global(cx).prevent_idle_sleep,
+                expected,
+                "{content}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_enable_checkpoints_defaults_to_true_and_follows_user_settings(cx: &mut gpui::App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::DisableAiSettings::register(cx);
+        AgentSettings::register(cx);
+        assert!(AgentSettings::get_global(cx).enable_checkpoints);
+
+        for (content, expected) in [
+            (r#"{"agent": {"enable_checkpoints": false}}"#, false),
+            (r#"{"agent": {"enable_checkpoints": true}}"#, true),
+            (r#"{"agent": {"enable_checkpoints": null}}"#, true),
+            (r#"{"agent": {}}"#, true),
+        ] {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(content, cx)
+                    .expect("user settings should load");
+            });
+            assert_eq!(
+                AgentSettings::get_global(cx).enable_checkpoints,
                 expected,
                 "{content}"
             );
